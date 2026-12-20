@@ -79,17 +79,23 @@ class FakeFirestore {
       },
     };
   }
-  async runTransaction<T>(cb: (tx: { get(ref: FakeRef): Promise<Awaited<ReturnType<FakeRef["get"]>>>; set(ref: FakeRef, value: Doc): void }) => Promise<T>): Promise<T> {
-    const pending: Array<{ ref: FakeRef; value: Doc }> = [];
+  async runTransaction<T>(cb: (tx: { get(ref: FakeRef): Promise<Awaited<ReturnType<FakeRef["get"]>>>; set(ref: FakeRef, value: Doc): void; delete(ref: FakeRef): void }) => Promise<T>): Promise<T> {
+    const pending: Array<{ ref: FakeRef; value?: Doc; del?: boolean }> = [];
     const tx = {
       get: (ref: FakeRef) => ref.get(),
       set: (ref: FakeRef, value: Doc) => {
         pending.push({ ref, value });
       },
+      delete: (ref: FakeRef) => {
+        pending.push({ ref, del: true });
+      },
     };
     const result = await cb(tx);
     if (result === true) {
-      for (const { ref, value } of pending) ref.fs.data.set(ref.path, structuredClone(value));
+      for (const { ref, value, del } of pending) {
+        if (del) ref.fs.data.delete(ref.path);
+        else ref.fs.data.set(ref.path, structuredClone(value!));
+      }
     } else if (pending.length) {
       throw new Error("transaction wrote but did not return true");
     }
@@ -172,6 +178,16 @@ describe("createFirebaseStore rooms", () => {
     expect(fs.data.has(`wm_rooms/${sha("a")}`)).toBe(false);
   });
 
+  it("deletes a room only when its version still matches", async () => {
+    const { fs, store } = setup();
+    await store.insertRoom("a", makeRoom("a"));
+    expect(await store.deleteRoomIfVersion("a", 1)).toBe(false);
+    expect(fs.data.has(`wm_rooms/${sha("a")}`)).toBe(true);
+    expect(await store.deleteRoomIfVersion("a", 0)).toBe(true);
+    expect(fs.data.has(`wm_rooms/${sha("a")}`)).toBe(false);
+    expect(await store.deleteRoomIfVersion("a", 0)).toBe(false);
+  });
+
   it("lists expired open host keys and old closed keys", async () => {
     const { store } = setup();
     await store.insertRoom("old-open", makeRoom("old-open", { host_seen: 100 }));
@@ -218,5 +234,46 @@ describe("createFirebaseStore rate limits", () => {
     expect(fs.data.has(path)).toBe(false);
     expect(fs.data.has(`wm_rate_limits/${sha("other")}`)).toBe(true);
     assertNoUndefined(fs.data.get(`wm_rate_limits/${sha("other")}`));
+  });
+
+  it("records hits atomically up to the limit", async () => {
+    const { store } = setup();
+    const results: boolean[] = [];
+    for (let i = 0; i < 6; i++) results.push(await store.recordRateHit("tag", 1000 + i, 1000 - 40, 5));
+    expect(results).toEqual([true, true, true, true, true, false]);
+    expect(await store.countRateHits("tag", 1000 - 40)).toBe(5);
+    // Outside the window the hits are pruned and the tag is accepted again.
+    expect(await store.recordRateHit("tag", 1100, 1100 - 40, 5)).toBe(true);
+  });
+
+  it("rechecks updated_at before deleting old rate docs", async () => {
+    const { fs, store } = setup();
+    await store.addRateHit("join|x", 100);
+    const path = `wm_rate_limits/${sha("join|x")}`;
+    const wrapped = {
+      collection(name: string) {
+        const real = fs.collection(name);
+        return {
+          doc: real.doc.bind(real),
+          where(field: string, op: string, value: number) {
+            const wrap = (q: ReturnType<typeof real.where>): { get(): Promise<Awaited<ReturnType<typeof q.get>>> } => ({
+              async get() {
+                const snap = await q.get();
+                // Simulate a concurrent failure landing after the sweep's query.
+                const current = fs.data.get(path);
+                if (current) fs.data.set(path, { ...current, updated_at: 500 });
+                return snap;
+              },
+            });
+            return { limit: (n: number) => wrap(real.where(field, op, value).limit(n)) };
+          },
+        };
+      },
+      runTransaction: fs.runTransaction.bind(fs),
+    };
+    const wrappedStore = createFirebaseStore(wrapped as unknown as Firestore);
+    await wrappedStore.deleteRateHitsBefore(200);
+    expect(fs.data.has(path)).toBe(true);
+    expect(fs.data.get(path)!.updated_at).toBe(500);
   });
 });

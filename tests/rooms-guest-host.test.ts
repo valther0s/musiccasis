@@ -19,6 +19,7 @@ import {
 } from "../lib/errors";
 import { qrSvg } from "../lib/qr";
 import {
+  GUEST_STALE,
   adminCheck,
   adminLogin,
   adminLogout,
@@ -207,6 +208,42 @@ describe("admin operations", () => {
       status: 429,
       body: { error: "ลองอีกครั้งในอีกสักครู่" },
     });
+  });
+
+  it("caps concurrent failed logins at the rate limit", async () => {
+    const env = makeEnv();
+    await claim(env);
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => adminLogin(req(env), "Party", { room: "Party", password: "bad" })),
+    );
+    expect(results.filter((r) => r.status === 403)).toHaveLength(5);
+    expect(results.filter((r) => r.status === 429)).toHaveLength(3);
+    expect(await env.store.countRateHits("pw|Party", 0)).toBe(5);
+  });
+
+  it("prunes expired admins, guest sessions and stale presence while polling", async () => {
+    const env = makeEnv();
+    const h = await withHost(env);
+    const stale = 1000 - GUEST_STALE - 1;
+    const oldAdmin = 1000 - COOKIE_MAX_AGE - 1;
+    const row = (await env.store.getRoom("Party"))!;
+    row.data.admins = { old: oldAdmin, fresh: 1000 };
+    row.data.guest_sessions = {
+      expired: { id: "g1", nickname: "Old", expires_at: 999 },
+      valid: { id: "g2", nickname: "New", expires_at: 5000 },
+    };
+    row.data.seen = { g1: stale, g2: 1000 };
+    expect(await env.store.updateRoom("Party", row.version, row.data)).toBe(true);
+    const before = (await env.store.getRoom("Party"))!;
+
+    const res = await getRoomState(req(env, { cookie: h.hostCookie }), "Party", h.hostSession);
+    expect(res.status).toBe(200);
+    const after = (await env.store.getRoom("Party"))!;
+    expect(after.version).toBe(before.version + 1);
+    expect(after.data.admins).toEqual({ fresh: 1000 });
+    expect(Object.keys(after.data.guest_sessions)).toEqual(["valid"]);
+    expect(after.data.seen).toEqual({ g2: 1000 });
+    expect(after.data.seq).toBe(before.data.seq);
   });
 
   it("revokes the previous admin token when logged in with its cookie", async () => {

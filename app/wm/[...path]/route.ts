@@ -1,3 +1,4 @@
+import { after } from "next/server";
 import { handleGet, handlePost, type ApiApp } from "@/lib/api";
 import { createSweeper } from "@/lib/cleanup";
 import { loadConfig } from "@/lib/config";
@@ -17,6 +18,7 @@ function getApp(): Promise<ApiApp> {
         deps,
         publicUrlOverride: config.publicUrl || undefined,
         sweep: createSweeper(deps),
+        schedule: (task) => after(task),
       };
     })();
   }

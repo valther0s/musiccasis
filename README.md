@@ -119,7 +119,7 @@ POST requests use JSON from the site's own origin (up to 16 KiB). API sessions u
 - `GET  /wm/health` — `{ok: true}`
 - `GET  /wm/qr.svg?data=…` — QR code (SVG)
 - `GET  /wm/search?room=…&q=…` — YouTube search results for joined guests
-- `GET  /wm/room?room=…&hostSession=…` — room state (`hostSession` is required only when polling as the host; 401 = join required, 404 = not found, 410 = closed)
+- `GET  /wm/room?room=…&hostSession=…` — room state (`hostSession` is required only when polling as the host; 401 = join required, or `{error:"ไม่ใช่จอใหญ่ของห้องนี้"}` when a supplied `hostSession` is stale/invalid; 404 = not found, 410 = closed)
 - `POST /wm/guest/join` `{room, nickname, pin | invite}` — join and receive a guest session cookie
 - `POST /wm/guest/nickname` `{room, nickname}` / `POST /wm/guest/leave` `{room}` — manage the guest session
 - `POST /wm/add` `{room, role, url | videoId}` — add a song (role defaults to `guest`)
@@ -314,7 +314,7 @@ npm run build     # production build
 - `GET  /wm/health` — `{ok: true}`
 - `GET  /wm/qr.svg?data=…` — สร้าง QR code (SVG)
 - `GET  /wm/search?room=…&q=…` — ผลค้นหาเพลงจาก YouTube สำหรับผู้ฟังที่เข้าห้องแล้ว
-- `GET  /wm/room?room=…&hostSession=…` — สถานะห้อง (ส่ง `hostSession` เฉพาะเมื่อ poll ในฐานะจอใหญ่; 401 = ต้องเข้าห้องก่อน, 404 = ไม่พบ, 410 = ปิดแล้ว)
+- `GET  /wm/room?room=…&hostSession=…` — สถานะห้อง (ส่ง `hostSession` เฉพาะเมื่อ poll ในฐานะจอใหญ่; 401 = ต้องเข้าห้องก่อน หรือ `{error:"ไม่ใช่จอใหญ่ของห้องนี้"}` หาก `hostSession` ที่ส่งมาเก่าหรือไม่ถูกต้อง, 404 = ไม่พบ, 410 = ปิดแล้ว)
 - `POST /wm/guest/join` `{room, nickname, pin | invite}` — เข้าห้องและรับคุกกี้ผู้ฟัง
 - `POST /wm/guest/nickname` `{room, nickname}` / `POST /wm/guest/leave` `{room}` — จัดการเซสชันผู้ฟัง
 - `POST /wm/add` `{room, role, url | videoId}` — เพิ่มเพลงเข้าคิว (ค่าเริ่มต้นของ role คือ `guest`)

@@ -58,6 +58,28 @@ describe("createSweeper", () => {
     expect((await inner.getRoom("r"))?.data.closed).toBeNull();
   });
 
+  it("does not delete a room reopened after it was listed as old and closed", async () => {
+    const inner = createMemoryStore([makeRoom("r", { closed: "admin", closed_at: 100 })]);
+    let reopened = false;
+    const store: RoomStore = {
+      ...inner,
+      async getRoom(key) {
+        const row = await inner.getRoom(key);
+        if (row && !reopened) {
+          reopened = true;
+          await inner.updateRoom("r", row.version, makeRoom("r", { closed: null, closed_at: null, host_seen: 1000 }));
+        }
+        return row;
+      },
+    };
+    const { sweep } = setup(store, 1000);
+    await sweep();
+    const row = await inner.getRoom("r");
+    expect(row).not.toBeNull();
+    expect(row?.data.closed).toBeNull();
+    expect(row?.data.host_seen).toBe(1000);
+  });
+
   it("deletes rate-limit docs not touched for 40 seconds", async () => {
     const store = createMemoryStore();
     await store.addRateHit("old", 500);

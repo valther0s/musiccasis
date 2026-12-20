@@ -67,6 +67,17 @@ export function createFirebaseStore(db: Firestore): RoomStore {
       await rooms().doc(docId(key)).delete();
     },
 
+    async deleteRoomIfVersion(key, expectedVersion) {
+      const ref = rooms().doc(docId(key));
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return false;
+        if ((snap.data() as RoomDoc).version !== expectedVersion) return false;
+        tx.delete(ref);
+        return true;
+      });
+    },
+
     async listExpiredHostKeys(cutoff) {
       const snap = await rooms().where("host_seen", "<", cutoff).limit(100).get();
       return snap.docs
@@ -100,9 +111,32 @@ export function createFirebaseStore(db: Firestore): RoomStore {
       });
     },
 
+    async recordRateHit(tag, at, since, limit) {
+      const ref = rates().doc(docId(tag));
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const existing = snap.exists ? ((snap.data() as RateDoc).hits ?? []) : [];
+        if (existing.filter((t) => t > since).length >= limit) return false;
+        const hits = existing.filter((t) => t > at - RATE_WINDOW);
+        hits.push(at);
+        const doc: RateDoc = { tag, hits, updated_at: at };
+        tx.set(ref, doc);
+        return true;
+      });
+    },
+
     async deleteRateHitsBefore(cutoff) {
       const snap = await rates().where("updated_at", "<", cutoff).limit(100).get();
-      await Promise.all(snap.docs.map((doc) => doc.ref.delete()));
+      for (const doc of snap.docs) {
+        const ref = doc.ref;
+        await db.runTransaction(async (tx) => {
+          const current = await tx.get(ref);
+          if (!current.exists) return false;
+          if ((current.data() as RateDoc).updated_at >= cutoff) return false;
+          tx.delete(ref);
+          return true;
+        });
+      }
     },
   };
 }

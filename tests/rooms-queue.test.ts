@@ -722,6 +722,8 @@ describe("updatePlayback", () => {
       { id: "n1", revision: 1.5 },
       { revision: 0 },
       { id: "n1", revision: 0, pos: "abc" },
+      { id: "n1", revision: 0, pos: " " },
+      { id: "n1", revision: 0, dur: "  " },
       { id: "n1", revision: 0, pos: Infinity },
       { id: "n1", revision: 0, pos: {} },
       { id: "n1", revision: 0, dur: -1 },

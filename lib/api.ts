@@ -41,6 +41,8 @@ export interface ApiApp {
   deps: Deps;
   publicUrlOverride?: string;
   sweep?: () => Promise<void>;
+  /** Lets the route keep cleanup alive after the response (e.g. Next `after`). */
+  schedule?: (task: () => Promise<void>) => void;
 }
 
 function publicOrigin(request: Request, app: ApiApp): string {
@@ -56,13 +58,20 @@ function reqCtx(request: Request, app: ApiApp, publicUrl: string): ReqCtx {
   };
 }
 
-async function runSweep(app: ApiApp): Promise<void> {
-  if (!app.sweep) return;
+async function runSweep(sweep: () => Promise<void>): Promise<void> {
   try {
-    await app.sweep();
+    await sweep();
   } catch (err) {
     console.error("watermusic sweep failed", err);
   }
+}
+
+function scheduleSweep(app: ApiApp): void {
+  if (!app.sweep) return;
+  const sweep = app.sweep;
+  const task = () => runSweep(sweep);
+  if (app.schedule) app.schedule(task);
+  else void task();
 }
 
 function errorResponse(err: unknown): Response {
@@ -184,7 +193,7 @@ export async function handleGet(request: Request, segments: string[], app: ApiAp
   } catch (err) {
     return errorResponse(err);
   } finally {
-    await runSweep(app);
+    scheduleSweep(app);
   }
 }
 
@@ -194,6 +203,6 @@ export async function handlePost(request: Request, segments: string[], app: ApiA
   } catch (err) {
     return errorResponse(err);
   } finally {
-    await runSweep(app);
+    scheduleSweep(app);
   }
 }

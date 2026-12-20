@@ -372,4 +372,21 @@ describe("sweep", () => {
     // Swallow silently or log; either is fine as long as the response is unaffected.
     spy.mockRestore();
   });
+
+  it("returns without waiting for a slow sweep", async () => {
+    let release!: () => void;
+    const { app } = makeApp({
+      sweep: () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    });
+    const res = await Promise.race([
+      get(app, "health"),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
+    ]);
+    expect(res).not.toBe("timeout");
+    expect((res as Response).status).toBe(200);
+    release();
+  });
 });

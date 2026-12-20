@@ -39,7 +39,7 @@ export function createSweeper(
       for (const key of old) {
         const row = await deps.store.getRoom(key);
         if (row && row.data.closed_at !== null && row.data.closed_at < cutoff) {
-          await deps.store.deleteRoom(key);
+          await deps.store.deleteRoomIfVersion(key, row.version);
         }
       }
     } catch (err) {

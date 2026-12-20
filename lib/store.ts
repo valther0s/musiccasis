@@ -11,10 +11,13 @@ export interface RoomStore {
   insertRoom(key: string, data: Room): Promise<boolean>;
   updateRoom(key: string, expectedVersion: number, data: Room): Promise<boolean>;
   deleteRoom(key: string): Promise<void>;
+  deleteRoomIfVersion(key: string, expectedVersion: number): Promise<boolean>;
   listExpiredHostKeys(cutoff: number): Promise<string[]>;
   listOldClosedKeys(cutoff: number): Promise<string[]>;
   countRateHits(tag: string, since: number): Promise<number>;
   addRateHit(tag: string, at: number): Promise<void>;
+  /** Atomically records a failure unless the tag already has `limit` hits since `since`. */
+  recordRateHit(tag: string, at: number, since: number, limit: number): Promise<boolean>;
   deleteRateHitsBefore(cutoff: number): Promise<void>;
 }
 
@@ -44,6 +47,12 @@ export function createMemoryStore(initial: Room[] = []): RoomStore {
     async deleteRoom(key) {
       rooms.delete(key);
     },
+    async deleteRoomIfVersion(key, expectedVersion) {
+      const row = rooms.get(key);
+      if (!row || row.version !== expectedVersion) return false;
+      rooms.delete(key);
+      return true;
+    },
     async listExpiredHostKeys(cutoff) {
       return [...rooms.values()]
         .filter((row) => row.data.closed_at === null && row.data.host_seen < cutoff)
@@ -62,6 +71,14 @@ export function createMemoryStore(initial: Room[] = []): RoomStore {
       const hits = existing.filter((t) => t > at - RATE_WINDOW);
       hits.push(at);
       rates.set(tag, { hits, updated_at: at });
+    },
+    async recordRateHit(tag, at, since, limit) {
+      const existing = rates.get(tag)?.hits ?? [];
+      if (existing.filter((t) => t > since).length >= limit) return false;
+      const hits = existing.filter((t) => t > at - RATE_WINDOW);
+      hits.push(at);
+      rates.set(tag, { hits, updated_at: at });
+      return true;
     },
     async deleteRateHitsBefore(cutoff) {
       for (const [tag, value] of rates) {

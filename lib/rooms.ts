@@ -90,6 +90,29 @@ export function touchGuest(room: Room, clientId: string, now: number): void {
   if (clientId) room.seen[clientId] = now;
 }
 
+export function pruneRoom(room: Room, now: number): boolean {
+  let changed = false;
+  for (const [k, ts] of Object.entries(room.admins)) {
+    if (now - ts >= COOKIE_MAX_AGE) {
+      delete room.admins[k];
+      changed = true;
+    }
+  }
+  for (const [k, g] of Object.entries(room.guest_sessions)) {
+    if (now >= g.expires_at) {
+      delete room.guest_sessions[k];
+      changed = true;
+    }
+  }
+  for (const [k, ts] of Object.entries(room.seen)) {
+    if (now - ts >= GUEST_STALE) {
+      delete room.seen[k];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function bump(room: Room): void {
   room.seq += 1;
 }
@@ -339,7 +362,7 @@ export async function getRoomState(req: ReqCtx, key: string, hostSession: string
     const admin = isAdmin(room, req.cookieHeader, now);
     if (!guest && !(admin || isHost(room, req.cookieHeader, null, now))) throw new GuestJoinRequiredError();
 
-    let dirty = false;
+    let dirty = pruneRoom(room, now);
     if (hostValid && now - room.host_seen > PRESENCE_FRESH_SEC) {
       room.host_seen = now;
       dirty = true;
@@ -429,7 +452,9 @@ export async function claimHost(req: ReqCtx, body: Record<string, unknown>): Pro
       return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
     }
     if (!verifyPassword(password, room.password)) {
-      await req.deps.store.addRateHit(rateTag, at);
+      if (!(await req.deps.store.recordRateHit(rateTag, at, at - RATE_WINDOW, MAX_RATE_HITS))) {
+        return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
+      }
       return { write: false, result: { status: 403, body: { error: "รหัสห้องไม่ถูกต้อง" } } };
     }
     if (hostActive(room, at) && body.force !== true) {
@@ -462,7 +487,9 @@ export async function adminLogin(req: ReqCtx, key: string, body: Record<string, 
       return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
     }
     if (typeof password !== "string" || !verifyPassword(password, room.password)) {
-      await req.deps.store.addRateHit(rateTag, at);
+      if (!(await req.deps.store.recordRateHit(rateTag, at, at - RATE_WINDOW, MAX_RATE_HITS))) {
+        return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
+      }
       return { write: false, result: { status: 403, body: { error: "รหัสห้องไม่ถูกต้อง" } } };
     }
     delete room.admins[cookieKey(room, ADMIN_COOKIE, req.cookieHeader)];
@@ -543,7 +570,9 @@ export async function joinGuest(req: ReqCtx, key: string, body: Record<string, u
         !/^[0-9]{6}$/.test(enteredPin) ||
         !timingSafeEqualStr(enteredPin, pin)
       ) {
-        await req.deps.store.addRateHit(rateTag, at);
+        if (!(await req.deps.store.recordRateHit(rateTag, at, at - RATE_WINDOW, MAX_RATE_HITS))) {
+          return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
+        }
         return { write: false, result: { status: 403, body: { error: "รหัสเข้าห้องไม่ถูกต้อง" } } };
       }
     }
@@ -894,7 +923,7 @@ export async function sendCmd(req: ReqCtx, key: string, body: Record<string, unk
 function toFloat(value: unknown): number {
   if (typeof value === "number") return value;
   if (value === undefined || value === null || value === "" || value === false || value === 0) return 0;
-  if (typeof value === "string") return Number(value);
+  if (typeof value === "string") return value.trim() ? Number(value) : NaN;
   if (typeof value === "boolean") return value ? 1 : 0;
   return NaN;
 }
