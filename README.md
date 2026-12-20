@@ -69,7 +69,7 @@ Copy `.env.example` to `.env.local` and fill it in. All variables are **server-o
 ### Install & run locally
 
 ```bash
-git clone https://github.com/your-username/WaterMusic.git
+git clone https://github.com/valther0s/WaterMusic.git
 cd WaterMusic
 npm install
 cp .env.example .env.local   # then fill in the values above
