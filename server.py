@@ -1480,8 +1480,10 @@ class Handler(BaseHTTPRequestHandler):
         with room["cond"]:
             if room["closed"]:
                 raise RoomClosed(room["closed"])
-            if host_session is not None and not self._is_host(room, host_session):
-                return self._json(401, {"error": "ไม่ใช่จอใหญ่ของห้องนี้"})
+            if host_session is not None:
+                if not self._is_host(room, host_session):
+                    return self._json(401, {"error": "ไม่ใช่จอใหญ่ของห้องนี้"})
+                room["host_seen"] = time.time()
             guest = self._guest(room)
             admin = self._is_admin(room)
             if not guest and not (admin or self._is_host(room)):

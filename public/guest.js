@@ -455,7 +455,7 @@
       leaving = false;
       $("#btnLeaveRoom").disabled = false;
     }
-    if (!es) connect();
+    if (!pollTimer) connect();
   };
 
   $("#hostBtn").onclick = () => window.open("/host/" + encodeURIComponent(ROOM), "_blank", "noopener");
@@ -634,18 +634,19 @@
   };
 
   // ---------------------------------------------------------------- //
-  // อัปเดตสด (SSE)
+  // อัปเดตสด (polling)
   // ---------------------------------------------------------------- //
-  let es = null;
-  let reconnectTimer = null;
+  let pollTimer = null;
+  let pollInFlight = false;
+  let pollGeneration = 0;
 
   function stopRoomStream() {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-    if (es) {
-      es.close();
-      es = null;
+    pollGeneration += 1;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
     }
+    pollInFlight = false;
   }
 
   async function showRoomEnd(r, entering = false) {
@@ -655,46 +656,39 @@
     return true;
   }
 
+  async function pollRoom(gen) {
+    if (gen !== pollGeneration || pollInFlight || closed || leaving) return;
+    pollInFlight = true;
+    try {
+      const r = await fetch("/wm/room?room=" + encodeURIComponent(ROOM), { cache: "no-store" });
+      if (closed || leaving || gen !== pollGeneration) return;
+      if (await showRoomEnd(r)) return;
+      if (r.status === 401) {
+        const j = await r.json().catch(() => ({}));
+        if (closed || leaving || gen !== pollGeneration) return;
+        return showAccess("กรุณาเข้าห้องก่อน");
+      }
+      if (!r.ok) return;
+      const state = await r.json();
+      if (closed || leaving || gen !== pollGeneration) return;
+      if (state.closed) return showClosed(state.closed);
+      S = state;
+      nickname = state.nickname || nickname;
+      if (!!adminSession !== state.admin) setAdmin(state.admin);
+      else render();
+    } catch (_) {
+      // network error: ignore and retry on the next tick
+    } finally {
+      if (gen === pollGeneration) pollInFlight = false;
+    }
+  }
+
   function connect() {
     if (closed || leaving || !nickname) return;
     stopRoomStream();
-    const source = new EventSource(
-      "/wm/events?role=guest&room=" + encodeURIComponent(ROOM)
-    );
-    es = source;
-    source.addEventListener("state", (e) => {
-      if (closed || es !== source) return;
-      S = JSON.parse(e.data);
-      if (S.closed) return showClosed(S.closed);
-      if (S.nickname) nickname = S.nickname;
-      if (!!adminSession !== S.admin) setAdmin(S.admin);
-      else render();
-    });
-    source.addEventListener("closed", (e) => {
-      if (closed || es !== source) return;
-      showClosed(JSON.parse(e.data).reason);
-    });
-    source.onerror = async () => {
-      if (es !== source) return;
-      source.close();
-      es = null;
-      if (closed || leaving) return;
-      try {
-        const r = await fetch("/wm/room?room=" + encodeURIComponent(ROOM));
-        if (es || closed || leaving) return;
-        if (await showRoomEnd(r)) return;
-        if (r.status === 401) return showAccess("กรุณาเข้าห้องก่อน");
-        if (r.ok) {
-          const state = await r.json();
-          if (es || closed || leaving) return;
-          if (!state.nickname) return showAccess("กรุณาเข้าห้องก่อน");
-          setAdmin(state.admin);
-        }
-      } catch (_) {}
-      if (es || closed || leaving) return;
-      clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connect, 2500);
-    };
+    const gen = pollGeneration;
+    pollRoom(gen);
+    pollTimer = setInterval(() => pollRoom(gen), 2000);
   }
 
   async function enterRoom(afterJoin = false) {

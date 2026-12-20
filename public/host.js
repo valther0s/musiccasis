@@ -11,7 +11,7 @@
   const pathKey = decodeURIComponent(hostIdx >= 0 && segs[hostIdx + 1] ? segs[hostIdx + 1] : "");
   let ROOM = pathKey;
   let hostSession = "";
-  let S = null, es = null, closed = false, started = false;
+  let S = null, pollTimer = null, pollInFlight = false, closed = false, started = false;
   let claimPending = false;
   let hostSessionEstablished = false; // เคยยืนยันตัวเป็น host สำเร็จในรอบนี้ — ใช้จำแนก "โดนแย่ง" จาก "token โทรม"
   let volume = parseInt(store.get("wm.vol") || "100", 10) || 100;
@@ -157,14 +157,16 @@
   }
 
   // ---------------------------------------------------------------- //
-  // ข้อมูลสด
+  // ข้อมูลสด (polling)
   // ---------------------------------------------------------------- //
-  let reconnectTimer = null;
   let sessionCheckRunning = false;
 
-  function scheduleReconnect(delay) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connect, delay);
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollInFlight = false;
   }
 
   async function checkHostSession() {
@@ -180,7 +182,7 @@
         await handleHostSessionStatus(r.status, j.reason, session);
       }
     } catch (_) {
-      // เครือข่ายขัดข้องชั่วคราว: คงหน้าไว้และลอง SSE ใหม่
+      // เครือข่ายขัดข้องชั่วคราว: คงหน้าไว้และลองรอบถัดไป
     } finally {
       sessionCheckRunning = false;
     }
@@ -207,53 +209,49 @@
     }
   }
 
-  function connect() {
-    // The cookie authenticates; the generation ID only pins this tab to its claim.
-    const url = "/wm/events?role=host&room=" + encodeURIComponent(ROOM) +
-      "&hostSession=" + encodeURIComponent(hostSession);
-    const source = new EventSource(url);
-    es = source;
-    source.addEventListener("state", (e) => {
-      if (closed || es !== source) return;
-      S = JSON.parse(e.data);
-      if (S.closed) return showClosed(S.closed);
-      hostSessionEstablished = true;
-      if (playbackIntent && (playbackIntent.id !== S.now?.id ||
-          playbackIntent.revision <= S.playback.revision)) {
-        playbackIntent = null;
+  async function pollRoom(session) {
+    if (pollInFlight || closed || !started || session !== hostSession) return;
+    pollInFlight = true;
+    try {
+      // The cookie authenticates; the generation ID only pins this tab to its claim.
+      const url = "/wm/room?room=" + encodeURIComponent(ROOM) +
+        "&hostSession=" + encodeURIComponent(hostSession);
+      const r = await fetch(url, { cache: "no-store" });
+      if (closed || !started || session !== hostSession) return;
+      if (r.ok) {
+        const state = await r.json().catch(() => null);
+        if (closed || !started || session !== hostSession || !state) return;
+        if (state.closed) return showClosed(state.closed);
+        S = state;
+        hostSessionEstablished = true;
+        if (playbackIntent && (playbackIntent.id !== S.now?.id ||
+            playbackIntent.revision <= S.playback.revision)) {
+          playbackIntent = null;
+        }
+        render();
+        handleCmd();
+        syncPlayer();
+        return;
       }
-      render();
-      handleCmd();
-      syncPlayer();
-    });
-    source.addEventListener("closed", (e) => {
-      if (closed || es !== source) return;
-      showClosed(JSON.parse(e.data).reason);
-    });
-    source.onerror = () => {
-      if (es !== source) return;
-      source.close();
-      es = null;
-      if (closed) return;
-      scheduleReconnect(2500);
-      checkHostSession();
-    };
-    fetch("/wm/room?" + new URLSearchParams({ room: ROOM, hostSession }))
-      .then(async (r) => {
-        const s = await r.json().catch(() => null);
-        if (closed || es !== source) return;
-        if (r.status === 404 || r.status === 410) {
-          return showClosed(r.status === 404 ? "missing" : s?.reason);
-        }
-        if (r.ok && s && !S) {
-          if (s.closed) return showClosed(s.closed);
-          S = s;
-          render();
-          // state มาแล้ว (pos/at) ค่อยสร้าง/เริ่ม player ได้ถูกต้อง ได้ต่อเพลง-เวลาเดิม
-          syncPlayer();
-        }
-      })
-      .catch(() => {});
+      const j = await r.json().catch(() => ({}));
+      if (closed || !started || session !== hostSession) return;
+      if (r.status === 401) {
+        await handleHostSessionStatus(401, j?.reason, session);
+      } else if (r.status === 404 || r.status === 410) {
+        showClosed(r.status === 404 ? "missing" : (j?.reason || "missing"));
+      }
+    } catch (_) {
+      // network error: ignore and retry on the next tick
+    } finally {
+      if (session === hostSession) pollInFlight = false;
+    }
+  }
+
+  function connect() {
+    stopPolling();
+    const session = hostSession;
+    pollRoom(session);
+    pollTimer = setInterval(() => pollRoom(session), 1500);
   }
 
   function returnToGate(msg, roomClosed) {
@@ -262,10 +260,8 @@
     started = false;
     closeSongLimitDialog();
     window.cancelRoomConfirmation();
+    stopPolling();
     releaseScreenWakeLock();
-    clearTimeout(reconnectTimer);
-    if (es) { try { es.close(); } catch (_) {} }
-    es = null;
     hostSession = "";
     // หยุดเพลง + ล้าง player/คิว/QR ไม่ให้อะไรค้าง (เสียง/รายการ/โค้ดสแกน)
     try { if (playerReady && player && player.stopVideo) player.stopVideo(); } catch (_) {}
