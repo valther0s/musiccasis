@@ -21,7 +21,7 @@ import { BadRequestError, BusyError, GuestJoinRequiredError, RoomClosedError, Ro
 import { qrSvg } from "./qr";
 import type { RoomStore, RoomRow } from "./store";
 import { NAME_BAD_RE, type ApiResult, type GuestSession, type PasswordHash, type PublicItem, type PublicState, type QueueItem, type Room, type VideoInfo, type Youtube } from "./types";
-import { cleanStr, youtubeThumbnail } from "./util";
+import { cleanStr, numDur, youtubeThumbnail } from "./util";
 
 export const GUEST_STALE = 75;
 export const HOST_TIMEOUT = 300;
@@ -663,4 +663,319 @@ export async function hostInvite(req: ReqCtx, key: string, hostSession: string |
     status: 200,
     body: { pin: issued.pin, qr: Buffer.from(svg, "utf8").toString("base64") },
   };
+}
+
+// ---- queue, playback and staff operations ---------------------------------- //
+
+export async function addSong(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  const initialRow = await req.deps.store.getRoom(key);
+  if (!initialRow) throw new RoomNotFoundError();
+  const initialRoom = initialRow.data;
+  if (initialRoom.closed) throw new RoomClosedError(initialRoom.closed);
+  const initial = participant(initialRoom, req.cookieHeader, body, req.deps.now());
+  if (!initialRoom.accepting && !initial.staff) {
+    return { status: 403, body: { error: "ห้องปิดรับเพลงชั่วคราว" } };
+  }
+
+  let vid: string;
+  if (body.url) {
+    vid = typeof body.url === "string" ? (req.deps.youtube.extractVideoId(body.url) ?? "") : "";
+    if (!vid) return { status: 400, body: { error: "ไม่รู้จักลิงก์ YouTube นี้" } };
+  } else if (req.deps.youtube.isValidVideoId(body.videoId)) {
+    vid = body.videoId;
+  } else {
+    return { status: 400, body: { error: "ไม่มีเพลงให้เพิ่ม" } };
+  }
+
+  const ratings = await req.deps.youtube.videoAgeRatings([vid], { watchWait: 2 });
+  if (ratings[vid] === true) {
+    return {
+      status: 422,
+      body: { error: "ไม่สามารถเพิ่มวิดีโอนี้ได้ เนื่องจากถูกจำกัดอายุ", code: "age_restricted" },
+    };
+  }
+
+  const cached = req.deps.youtube.cachedMeta(vid);
+  let info: VideoInfo;
+  if (cached) {
+    info = cached;
+  } else {
+    const bodyInfo: VideoInfo = {
+      videoId: vid,
+      title: cleanStr(body.title, 200) || `YouTube video ${vid}`,
+      author: cleanStr(body.author, 100),
+      duration: numDur(body.duration),
+      thumb: typeof body.thumb === "string" ? body.thumb : "",
+      art: "",
+    };
+    try {
+      const linked = await req.deps.youtube.linkItem(vid);
+      const linkedTitle = cleanStr(linked.title, 200);
+      info = {
+        videoId: vid,
+        title: linkedTitle && linkedTitle !== `YouTube video ${vid}` ? linkedTitle : bodyInfo.title,
+        author: cleanStr(linked.author, 100) || bodyInfo.author,
+        duration: linked.duration ?? bodyInfo.duration,
+        thumb: linked.thumb || bodyInfo.thumb,
+        art: linked.art || "",
+      };
+    } catch {
+      info = bodyInfo;
+    }
+  }
+
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    const { guest, staff } = participant(room, req.cookieHeader, body, at);
+    if (!room.accepting && !staff) {
+      return { write: false, result: { status: 403, body: { error: "ห้องปิดรับเพลงชั่วคราว" } } };
+    }
+    if (room.queue.length >= MAX_QUEUE) {
+      return { write: false, result: { status: 413, body: { error: "คิวเต็มแล้ว" } } };
+    }
+    const viewer = guest ? guest.id : "";
+    const limit = room.song_limit;
+    if (!staff && limit && queuedBy(room, viewer) >= limit) {
+      return { write: false, result: { status: 409, body: { error: "คุณมีเพลงรอในคิวถึงลิมิตแล้ว" } } };
+    }
+    touchGuest(room, viewer, at);
+    const item = makeItem(info, guest, at);
+    let pos = 0;
+    if (room.now === null && hostActive(room, at) && room.queue.length === 0) {
+      room.now = item;
+      room.playing = true;
+      room.pos = 0;
+      room.at = at;
+      room.dur = item.duration || 0;
+    } else {
+      room.queue.push(item);
+      pos = room.queue.length;
+    }
+    const stateItem = decorated(item, viewer);
+    bump(room);
+    return { write: true, room, result: { status: 200, body: { item: stateItem, pos } } };
+  });
+}
+
+export async function removeSong(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    const { guest, staff } = participant(room, req.cookieHeader, body, at);
+    const itemId = typeof body.id === "string" ? body.id : "";
+    const idx = room.queue.findIndex((item) => item.id === itemId);
+    if (idx < 0) return { write: false, result: { status: 404, body: { error: "ไม่พบเพลงนี้ในคิว" } } };
+    const item = room.queue[idx];
+    if (!staff && guest!.id !== item.by) {
+      return { write: false, result: { status: 403, body: { error: "ลบได้เฉพาะเพลงของตัวเองเท่านั้น" } } };
+    }
+    room.queue.splice(idx, 1);
+    bump(room);
+    const state = { ...publicState(room, guest, at), admin: isAdmin(room, req.cookieHeader, at) };
+    return { write: true, room, result: { status: 200, body: state } };
+  });
+}
+
+export async function skipSong(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    const { guest, staff } = participant(room, req.cookieHeader, body, at);
+    const current = room.now;
+    if (!current) return { write: false, result: { status: 400, body: { error: "ยังไม่มีเพลงกำลังเล่นอยู่" } } };
+    if (body.id && body.id !== current.id) {
+      return { write: false, result: { status: 409, body: { error: "เพลงนั้นไม่ได้กำลังเล่น" } } };
+    }
+    if (!staff && guest!.id !== current.by) {
+      return {
+        write: false,
+        result: { status: 403, body: { error: "ข้ามได้เฉพาะเจ้าของเพลง จอใหญ่ หรือผู้ดูแลเท่านั้น" } },
+      };
+    }
+    advance(room, at);
+    bump(room);
+    const state = { ...publicState(room, guest, at), admin: isAdmin(room, req.cookieHeader, at) };
+    return { write: true, room, result: { status: 200, body: state } };
+  });
+}
+
+export async function moveSong(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    requireStaff(room, req.cookieHeader, body, at);
+    const queue = room.queue;
+    const idx = queue.findIndex((item) => item.id === body.id);
+    if (idx < 0) return { write: false, result: { status: 404, body: { error: "ไม่พบเพลงนี้ในคิว" } } };
+    let to = body.to === "up" ? idx - 1 : idx + 1;
+    to = Math.max(0, Math.min(queue.length - 1, to));
+    const [item] = queue.splice(idx, 1);
+    queue.splice(to, 0, item);
+    bump(room);
+    return { write: true, room, result: { status: 200, body: "ok" } };
+  });
+}
+
+export async function clearQueue(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    requireStaff(room, req.cookieHeader, body, at);
+    room.queue = [];
+    bump(room);
+    return { write: true, room, result: { status: 200, body: "ok" } };
+  });
+}
+
+export async function setAccepting(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    requireStaff(room, req.cookieHeader, body, at);
+    room.accepting = "on" in body ? Boolean(body.on) : true;
+    bump(room);
+    return { write: true, room, result: { status: 200, body: "ok" } };
+  });
+}
+
+export async function setSongLimit(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    requireStaff(room, req.cookieHeader, body, at);
+    const limit = body.limit;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit >= 2 ** 53) {
+      throw new BadRequestError("ใส่จำนวนเต็มตั้งแต่ 0 ขึ้นไป");
+    }
+    if (limit !== room.song_limit) {
+      room.song_limit = limit;
+      bump(room);
+      return { write: true, room, result: { status: 200, body: { songLimit: limit, seq: room.seq } } };
+    }
+    return { write: false, result: { status: 200, body: { songLimit: limit, seq: room.seq } } };
+  });
+}
+
+const CMD_ACTIONS = new Set(["toggle", "restart", "volup", "voldown", "fullscreen"]);
+
+export async function sendCmd(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    requireStaff(room, req.cookieHeader, body, at);
+    const action = body.action;
+    if (typeof action !== "string" || !CMD_ACTIONS.has(action)) {
+      return { write: false, result: { status: 400, body: { error: "ไม่รู้จักคำสั่งนี้" } } };
+    }
+    room.cmd = action;
+    room.cmd_seq += 1;
+    bump(room);
+    return { write: true, room, result: { status: 200, body: "ok" } };
+  });
+}
+
+function toFloat(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (value === undefined || value === null || value === "" || value === false || value === 0) return 0;
+  if (typeof value === "string") return Number(value);
+  if (typeof value === "boolean") return value ? 1 : 0;
+  return NaN;
+}
+
+function updatePlaybackState(room: Room, body: Record<string, unknown>, at: number): void {
+  const nowId = room.now ? room.now.id : null;
+  const sequenced = "revision" in body;
+  const control = sequenced && "playing" in body;
+  const revision = body.revision;
+  if (sequenced) {
+    if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0 || !body.id) {
+      throw new BadRequestError("ข้อมูลการเล่นไม่ถูกต้อง");
+    }
+    if (body.id !== nowId) return;
+    const currentRevision = room.playback_revision;
+    if (control && revision <= currentRevision) return;
+    if (!control && revision !== currentRevision) return;
+  }
+
+  const position = toFloat(body.pos);
+  const duration = toFloat(body.dur);
+  if (!Number.isFinite(position) || !Number.isFinite(duration) || duration < 0) {
+    throw new BadRequestError("ข้อมูลการเล่นไม่ถูกต้อง");
+  }
+
+  const snapshot = JSON.stringify([room.playing, room.fullscreen, room.dur, room.last_skip, nowId]);
+  let seekJump = false;
+  if ("pos" in body) {
+    const incoming = Math.max(0, position);
+    const expected = Number(room.pos || 0) + (room.playing ? at - Number(room.at || 0) : 0);
+    seekJump = Math.abs(incoming - expected) > 2.5;
+    room.pos = incoming;
+    room.at = at;
+  }
+  if (duration) room.dur = duration;
+  if ("fullscreen" in body) room.fullscreen = Boolean(body.fullscreen);
+  if ("playing" in body) {
+    const playing = Boolean(body.playing);
+    // Older Host clients report transient pauses while the next video loads.
+    const guard =
+      !control && !playing && at < Number(room.play_guard_until || 0) && position < 3;
+    if (!guard) room.playing = playing;
+    if (control) room.playback_revision = revision as number;
+  }
+  if (body.error && room.now) room.last_skip = { at };
+  if (body.ended && room.now) advance(room, at);
+
+  const current = JSON.stringify([
+    room.playing,
+    room.fullscreen,
+    room.dur,
+    room.last_skip,
+    room.now ? room.now.id : null,
+  ]);
+  if (control || seekJump || current !== snapshot) bump(room);
+}
+
+export async function updatePlayback(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) return { write: false, result: { status: 401, body: { error: "ไม่ใช่จอใหญ่ของห้องนี้" } } };
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    const session = typeof body.hostSession === "string" ? body.hostSession : "";
+    if (!isHost(room, req.cookieHeader, session, at)) {
+      return { write: false, result: { status: 401, body: { error: "ไม่ใช่จอใหญ่ของห้องนี้" } } };
+    }
+    room.host_seen = at;
+    updatePlaybackState(room, body, at);
+    return { write: true, room, result: { status: 200, body: "ok" } };
+  });
+}
+
+export async function closeRoomAsStaff(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    requireStaff(room, req.cookieHeader, body, at);
+    closeRoom(room, "admin", at);
+    return { write: true, room, result: { status: 200, body: "ok" } };
+  });
 }
