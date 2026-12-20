@@ -11,7 +11,7 @@ export interface RoomStore {
   insertRoom(key: string, data: Room): Promise<boolean>;
   updateRoom(key: string, expectedVersion: number, data: Room): Promise<boolean>;
   deleteRoom(key: string): Promise<void>;
-  deleteRoomIfVersion(key: string, expectedVersion: number): Promise<boolean>;
+  deleteRoomIfVersion(key: string, expectedVersion: number, closedBefore: number): Promise<boolean>;
   listExpiredHostKeys(cutoff: number): Promise<string[]>;
   listOldClosedKeys(cutoff: number): Promise<string[]>;
   countRateHits(tag: string, since: number): Promise<number>;
@@ -47,9 +47,16 @@ export function createMemoryStore(initial: Room[] = []): RoomStore {
     async deleteRoom(key) {
       rooms.delete(key);
     },
-    async deleteRoomIfVersion(key, expectedVersion) {
+    async deleteRoomIfVersion(key, expectedVersion, closedBefore) {
       const row = rooms.get(key);
-      if (!row || row.version !== expectedVersion) return false;
+      if (
+        !row ||
+        row.version !== expectedVersion ||
+        row.data.closed_at === null ||
+        row.data.closed_at >= closedBefore
+      ) {
+        return false;
+      }
       rooms.delete(key);
       return true;
     },

@@ -178,14 +178,15 @@ describe("createFirebaseStore rooms", () => {
     expect(fs.data.has(`wm_rooms/${sha("a")}`)).toBe(false);
   });
 
-  it("deletes a room only when its version still matches", async () => {
+  it("deletes a room only when its version and closure still match", async () => {
     const { fs, store } = setup();
-    await store.insertRoom("a", makeRoom("a"));
-    expect(await store.deleteRoomIfVersion("a", 1)).toBe(false);
+    await store.insertRoom("a", makeRoom("a", { closed: "admin", closed_at: 100 }));
+    expect(await store.deleteRoomIfVersion("a", 1, 200)).toBe(false);
+    expect(await store.deleteRoomIfVersion("a", 0, 100)).toBe(false);
     expect(fs.data.has(`wm_rooms/${sha("a")}`)).toBe(true);
-    expect(await store.deleteRoomIfVersion("a", 0)).toBe(true);
+    expect(await store.deleteRoomIfVersion("a", 0, 200)).toBe(true);
     expect(fs.data.has(`wm_rooms/${sha("a")}`)).toBe(false);
-    expect(await store.deleteRoomIfVersion("a", 0)).toBe(false);
+    expect(await store.deleteRoomIfVersion("a", 0, 200)).toBe(false);
   });
 
   it("lists expired open host keys and old closed keys", async () => {

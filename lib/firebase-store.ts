@@ -67,12 +67,19 @@ export function createFirebaseStore(db: Firestore): RoomStore {
       await rooms().doc(docId(key)).delete();
     },
 
-    async deleteRoomIfVersion(key, expectedVersion) {
+    async deleteRoomIfVersion(key, expectedVersion, closedBefore) {
       const ref = rooms().doc(docId(key));
       return db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
         if (!snap.exists) return false;
-        if ((snap.data() as RoomDoc).version !== expectedVersion) return false;
+        const value = snap.data() as RoomDoc;
+        if (
+          value.version !== expectedVersion ||
+          value.closed_at === null ||
+          value.closed_at >= closedBefore
+        ) {
+          return false;
+        }
         tx.delete(ref);
         return true;
       });
