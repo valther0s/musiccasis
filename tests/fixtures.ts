@@ -1,0 +1,35 @@
+import type { Room } from "../lib/types";
+
+export function makeRoom(key: string, overrides: Partial<Room> = {}): Room {
+  return {
+    key,
+    password: { salt: "00".repeat(16), hash: "00".repeat(64) },
+    host_token_hash: "",
+    host_session: "",
+    host_expires_at: 0,
+    host_seen: 1000,
+    queue: [],
+    now: null,
+    playing: false,
+    pos: 0,
+    at: 1000,
+    dur: 0,
+    admins: {},
+    guest_invite: "",
+    guest_sessions: {},
+    seen: {},
+    seq: 0,
+    cmd_seq: 0,
+    cmd: null,
+    play_guard_until: 0,
+    playback_revision: 0,
+    last_skip: null,
+    accepting: true,
+    song_limit: 0,
+    fullscreen: false,
+    created_at: 1000,
+    closed: null,
+    closed_at: null,
+    ...overrides,
+  };
+}

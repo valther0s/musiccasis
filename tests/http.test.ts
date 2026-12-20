@@ -32,7 +32,7 @@ describe("readJsonBody", () => {
   });
 
   it("rejects text/plain and missing content-type with 415", async () => {
-    for (const headers of [{ "content-type": "text/plain" }, {}]) {
+    for (const headers of [{ "content-type": "text/plain" }, {}] as Record<string, string>[]) {
       const err = await readJsonBody(post('{"a":1}', headers)).catch((e) => e);
       expect(err).toBeInstanceOf(ApiError);
       expect(err.status).toBe(415);
