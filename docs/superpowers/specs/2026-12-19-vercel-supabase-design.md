@@ -1,29 +1,32 @@
-# WaterMusic on Vercel + Supabase — Design
+# WaterMusic on Vercel + Firebase — Design
 
 Date: 2026-12-19
-Status: Draft for approval (builder review pending)
+Status: Approved (database changed from Supabase to Firebase at the user's request
+after approval)
 
 ## Intent
 
-Make WaterMusic deployable and usable as a Vercel app with Supabase (Postgres) as the
-only persistent store, so rooms, queues, guest identities and playback state survive
-serverless invocations and are shared by every function instance. Today the app is a
-single long-running Python process (`server.py`) whose rooms live in memory, with SSE
-push, background threads and local encrypted files. Vercel functions are stateless,
+Make WaterMusic deployable and usable as a Vercel app with Firebase (Cloud Firestore)
+as the only persistent store, so rooms, queues, guest identities and playback state
+survive serverless invocations and are shared by every function instance. Today the app
+is a single long-running Python process (`server.py`) whose rooms live in memory, with
+SSE push, background threads and local encrypted files. Vercel functions are stateless,
 short-lived and can run concurrently, so the backend must be rewritten and real-time
 push replaced.
 
 The chosen approach (user picked option 2 out of three) is a full rewrite of the backend
-as a Next.js app in TypeScript, using Supabase through `@supabase/supabase-js` on the
-server only. The frontend stays the existing static HTML/CSS/JS in `public/`, with the
-SSE code replaced by polling.
+as a Next.js app in TypeScript, using Firebase Admin SDK (`firebase-admin`) against
+Firestore on the server only. The frontend stays the existing static HTML/CSS/JS in
+`public/`, with the SSE code replaced by polling. (The design was first written for
+Supabase/Postgres; the user then asked to use Firebase instead, so storage is Firestore
+and everything else is unchanged.)
 
 ## Goals
 
 - A Next.js (App Router, TypeScript) app that builds with `next build` and deploys to
   Vercel with static assets from `public/` and `/wm/*` API route handlers.
-- All room state in Supabase Postgres; no in-memory room state, local files, or
-  background threads required for correctness.
+- All room state in Firestore; no in-memory room state, local files, or background
+  threads required for correctness.
 - Same URLs, cookies, API shapes, status codes, error codes, Thai error strings, and
   security behavior as `server.py`, except where this document states an adaptation.
 - Live-ish updates by polling the existing `GET /wm/room` endpoint (guests ~2s, host
@@ -35,7 +38,7 @@ SSE code replaced by polling.
 
 - Importing/migrating existing `rooms.json` data or its local encryption keys. Rooms
   are transient party sessions; fresh start.
-- Supabase Realtime, WebSockets, or any push channel. Polling only.
+- Firestore realtime listeners, WebSockets, or any push channel. Polling only.
 - Keeping SSE (`/wm/events`) alive for old clients.
 - Deleting `server.py`, `requirements.txt`, or existing local Python deployments; they
   stay as the legacy self-hosted version (one small compatibility patch, listed under
@@ -48,27 +51,30 @@ SSE code replaced by polling.
 
 - Vercel serverless functions: no shared memory, no reliable post-response work, read-only
   filesystem. Node.js runtime for all API routes.
-- Supabase is reached only from the server with the service-role key. No Supabase key or
-  table access ever reaches the browser.
+- Firebase is reached only from the server through a service-account key. No Firebase
+  SDK, key, or direct client access ever reaches the browser; Firestore security rules
+  deny all client reads/writes (Admin SDK bypasses rules).
 - Local machine has Node 26 and no working Python; tests and `next build` are the
-  verification path here. Live Supabase/browser e2e requires the user's project
+  verification path here. Live Firebase/browser e2e requires the user's project
   credentials and happens at deploy time.
 - Assumed scale/plan: a party room with tens of guests (up to ~50), on Vercel Hobby
-  (Fluid compute: 300s default and max function duration) and Supabase Free. If much
-  larger rooms or paid tiers are expected, the presence-write throttling and CAS retry
-  budget below should be revisited.
-- Supabase calls go over the network per request (no connection pool in serverless);
-  each request is a small number of simple row queries.
+  (Fluid compute: 300s default and max function duration) and Firebase Spark (free)
+  plan. If much larger rooms or paid tiers are expected, the presence-write throttling
+  and CAS retry budget below should be revisited.
+- Firestore calls go over the network per request (no connection reuse guaranteed in
+  serverless); each request is a small number of document reads/writes/transactions.
+  One room document stays far below Firestore's 1 MiB document limit (max 300 queue
+  items plus session maps is well under 200 KB).
 
 ## Approaches considered
 
-1. Port `server.py` logic to Vercel Python functions + Supabase, polling instead of SSE.
-   Smallest diff, but keeps a Python serverless runtime and can't be run locally here;
-   less idiomatic with Supabase's JS tooling.
-2. **Chosen:** rewrite backend as Next.js + TypeScript on Vercel, Supabase via
-   `@supabase/supabase-js`, static `public/` frontend, polling instead of SSE. Most work
-   and behavior-drift risk, but standard Vercel stack, testable locally with Node.
-3. Keep `server.py` as a long-running server with Supabase only as storage. Keeps SSE and
+1. Port `server.py` logic to Vercel Python functions + a hosted database, polling instead
+   of SSE. Smallest diff, but keeps a Python serverless runtime and can't be run locally
+   here; less idiomatic on Vercel.
+2. **Chosen:** rewrite backend as Next.js + TypeScript on Vercel, Firebase Admin SDK +
+   Firestore (`firebase-admin`), static `public/` frontend, polling instead of SSE. Most
+   work and behavior-drift risk, but standard Vercel stack, testable locally with Node.
+3. Keep `server.py` as a long-running server with cloud storage only. Keeps SSE and
    threads intact but needs a persistent host, not Vercel; rejected because it does not
    meet the request.
 
@@ -81,9 +87,9 @@ Browser (public/*.html + *.js, unchanged UI)
 Next.js App Router on Vercel
   app/wm/[...path]/route.ts   -> GET/POST dispatch (single catch-all)
   lib/                        -> rooms, auth, http helpers, youtube, invite crypto, qr
-  |  @supabase/supabase-js (service role, server-only)
+  |  firebase-admin (service account, server-only)
   v
-Supabase Postgres: wm_rooms, wm_rate_hits
+Cloud Firestore: wm_rooms, wm_rate_limits
 ```
 
 `server.py` is the behavioral reference for every endpoint; it should be read alongside
@@ -96,13 +102,15 @@ must match unless an adaptation is listed below.
 package.json, tsconfig.json, next.config.ts, vitest.config.ts, .env.example
 app/wm/[...path]/route.ts        # catch-all GET + POST, runtime = "nodejs"
 lib/store.ts                     # RoomStore interface + in-memory implementation
-lib/supabase-store.ts            # Supabase/PostgREST implementation
+lib/firebase-store.ts            # Firestore implementation (firebase-admin)
+lib/deps.ts                      # builds Firebase app + default deps from config
 lib/rooms.ts                     # room helpers + operations (claim, join, add, pos, ...)
 lib/auth.ts                      # hashing, cookies, AES-GCM invite tokens, rate limits
 lib/http.ts                      # response/cookie/JSON/body/validation helpers
+lib/util.ts                      # cleanStr, numDur
 lib/youtube.ts                   # search, watch details, oEmbed, age ratings
 lib/qr.ts                        # qrcode -> SVG
-supabase/schema.sql              # tables, indexes, RLS enabled with no policies
+firestore.rules                  # deny all direct client access (Admin SDK only)
 tests/*.test.ts                  # vitest
 public/                          # existing frontend files (+ polling edits in JS)
 ```
@@ -119,24 +127,29 @@ the static pages.
 
 ## Data model and concurrency
 
-`supabase/schema.sql`:
+Firestore (Native mode), two top-level collections, all numeric times in epoch seconds
+(no Firestore `Timestamp` conversions):
 
-```sql
-create table public.wm_rooms (
-  key text primary key,
-  data jsonb not null,
-  version bigint not null default 0,
-  host_seen timestamptz not null default now(),
-  closed_at timestamptz
-);
-create table public.wm_rate_hits (
-  tag text not null,
-  ts timestamptz not null default now()
-);
-create index wm_rate_hits_tag_ts_idx on public.wm_rate_hits (tag, ts);
-alter table public.wm_rooms enable row level security;
-alter table public.wm_rate_hits enable row level security;
--- no policies: only the service role (server) can read/write
+- `wm_rooms/{roomDocId}` → `{ key: string, data: <room object>, version: number,
+  host_seen: number, closed_at: number | null }`.
+  `roomDocId = sha256_hex(roomKey)` because Firestore document IDs cannot contain `/`,
+  cannot be `.`/`..`, and cannot match `__.*__`, while WaterMusic room names may contain
+  `__`. The real room key stays in `key` and `data.key`. `host_seen` and `closed_at`
+  mirror `data.host_seen`/`data.closed_at` as top-level numbers for sweeps.
+- `wm_rate_limits/{sha256_hex(tag)}` → `{ tag: string, hits: number[], updated_at: number }`.
+  `hits` holds failure timestamps (epoch seconds); `updated_at` is the last hit time for
+  pruning. A hash of the tag is the doc ID (tags contain `|` and invite ciphertexts;
+  hashing keeps IDs short and safe and hides invite ciphertext in doc IDs).
+
+`firestore.rules`:
+
+```
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} { allow read, write: if false; }
+  }
+}
 ```
 
 `data` is the room snapshot, same field names/semantics as the Python room dict minus
@@ -145,20 +158,25 @@ host_token_hash, host_session, host_expires_at, host_seen, queue, now, playing, 
 dur, admins, guest_invite, guest_sessions, seen, seq, cmd_seq, cmd, play_guard_until,
 playback_revision, last_skip, accepting, song_limit, fullscreen, created_at, closed,
 closed_at`. `seen` (guest id → last-seen epoch) is now persisted, not memory-only.
-Columns `host_seen` and `closed_at` mirror the matching `data` timestamps for indexed
-sweeps.
 
-**Atomic updates — optimistic CAS in the app layer.** Every mutating request runs:
+**Atomic updates — optimistic CAS in the app layer backed by Firestore transactions.**
+`RoomStore.updateRoom(key, expectedVersion, data)` runs a Firestore transaction:
+read the room doc; if missing or `version !== expectedVersion` return `false` (no
+write); otherwise write the full doc with `version = expectedVersion + 1` and return
+`true`. `insertRoom(key, data)` runs a transaction that writes only if the doc does not
+exist (returns `false` if it does). The operation logic runs outside the Firestore
+transaction:
 
-1. Read row `(data, version)` by `key` (or treat as missing).
+1. Read document `(data, version)` (or treat as missing).
 2. Apply the operation in TypeScript to a cloned room object (password hashing, YouTube
    fetch, invite creation etc. happen before or outside the CAS step as appropriate).
-3. If the room state changed, `UPDATE wm_rooms SET data=…, version=version+1,
-   host_seen=…, closed_at=… WHERE key=… AND version=…`, then check a row was returned.
-4. On conflict/0 rows, re-read and retry the operation (bounded retries, e.g. 12 with a
-   few ms of jittered backoff; then 503 with a Thai retry error). Creating a room uses
-   `INSERT … ON CONFLICT (key) DO NOTHING`; conflict means re-read and re-evaluate (e.g.
-   `claim` finds the room now exists).
+3. If the room state changed, call `updateRoom(key, version, newData)`; `false` means
+   another writer won.
+4. On conflict, re-read and retry the whole operation (up to 12 attempts with a few ms
+   of jittered backoff; then 503 with a Thai retry error). Creating a room uses
+   `insertRoom`; `false` means re-read and re-evaluate (e.g. `claim` finds the room now
+   exists). Operation logic never runs inside a Firestore transaction, so side effects
+   like `addRateHit` cannot repeat on a Firestore retry.
 5. Generator/response side effects (cookies, JSON) are produced only after the commit.
 
 Read-only requests (`GET /wm/search`, `GET /wm/admin/check`) do not write.
@@ -182,19 +200,25 @@ see); playback position samples write the row without bumping `seq`. `admins` st
 `sha256(token) -> {id, nickname, expires_at}`; same token/cookie scheme as Python.
 
 **Cleanup without a background worker.** Best-effort opportunistic sweep, throttled to
-~once per 60s per instance (cheap indexed queries) and triggered from request handling:
-close rooms whose `host_seen` is older than `HOST_TIMEOUT` (300s) by CAS-applying
+~once per 60s per instance and triggered from request handling: close rooms whose
+`host_seen` is older than `HOST_TIMEOUT` (300s) by CAS-applying
 `close_room(room, "timeout")`; delete rooms closed more than
-`ROOM_TTL_AFTER_CLOSE` (300s) ago; delete `wm_rate_hits` older than the 40s window.
-Expired sessions are treated as invalid at use (as in Python); stale `seen` entries do
-not count toward `guests_online` (75s window). Cleanup failures are logged, never fail
-the request. There is no guarantee a room closes at exactly 5 minutes, only that it is
-closed when any request next sweeps after the timeout.
+`ROOM_TTL_AFTER_CLOSE` (300s) ago; delete rate-limit docs not touched for 40s. Queries
+use only single-field range filters (Firestore's automatic single-field indexes, no
+composite indexes): `wm_rooms.where("host_seen", "<", cutoff).limit(100)` then keep docs
+with `closed_at === null`; `wm_rooms.where("closed_at", "<", cutoff).limit(100)`;
+`wm_rate_limits.where("updated_at", "<", cutoff).limit(100)`. Expired sessions are
+treated as invalid at use (as in Python); stale `seen` entries do not count toward
+`guests_online` (75s window). Cleanup failures are logged, never fail the request.
+There is no guarantee a room closes at exactly 5 minutes, only that it is closed when
+any request next sweeps after the timeout.
 
 **Rate limiting.** Same tags (`pw|<room>`, `join|<sha256(invite or room)>`) and rule
-(>= 5 failed attempts within 40s → 429) but backed by `wm_rate_hits`: count rows for tag
-with `ts > now()-40s`; on failure insert a row. (Race between count and insert is
-accepted; brute-force protection is not weakened materially.) Password hashing uses
+(>= 5 failed attempts within 40s → 429) backed by `wm_rate_limits/{sha256(tag)}`:
+`countRateHits(tag, since)` reads the doc and counts `hits > since` (missing doc → 0);
+`addRateHit(tag, at)` runs a transaction reading the doc, dropping hits `<= at - 40`,
+appending `at`, setting `tag`/`updated_at = at` (creating if missing);
+`deleteRateHitsBefore(cutoff)` deletes docs with `updated_at < cutoff`. Password hashing uses
 Node `crypto.scryptSync` with the same parameters/salt/hash hex format as Python
 (`_hash_password` / `_verify_password`), so verification logic is equivalent.
 
@@ -294,13 +318,19 @@ Single `app/wm/[...path]/route.ts` dispatching GET/POST like `Handler.do_GET` /
 
 ## Configuration and deployment
 
-- Env vars (server-only): `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
-  `WATERMUSIC_SECRET` (required); `WATERMUSIC_YOUTUBE_API_KEY`,
+- Env vars (server-only): `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`,
+  `FIREBASE_PRIVATE_KEY` (service-account fields; literal `\n` in the key is converted
+  to newlines), `WATERMUSIC_SECRET` (required); `WATERMUSIC_YOUTUBE_API_KEY`,
   `WATERMUSIC_PUBLIC_URL` (optional). Documented in `.env.example` and README.
-- Setup: run `supabase/schema.sql` in the Supabase SQL editor; `npm install`;
-  `npm run dev` with `.env.local`; `npm test`; `npm run build`; deploy via Vercel
-  (import repo or `vercel`). No `vercel.json` should be needed unless Next config
-  can't express a rewrite/header.
+- Setup: create a Firebase project with Cloud Firestore (Native mode) enabled; create
+  a service account key (Project settings → Service accounts → Generate new private key)
+  and copy `project_id`, `client_email`, `private_key` into the three env vars; publish
+  `firestore.rules` (Firebase console Rules tab, or `firebase deploy --only
+  firestore:rules`). Then `npm install`; `npm run dev` with `.env.local`; `npm test`;
+  `npm run build`; deploy via Vercel (import repo or `vercel`) with the same env vars.
+  No `vercel.json` should be needed unless Next config can't express a rewrite/header;
+  no database schema or index creation step is needed (Firestore creates collections
+  on first write and has automatic single-field indexes).
 - Legacy `server.py`, `requirements.txt`, `rooms.json`, `.gitignore` additions for
   Next (`node_modules`, `.next`, `.env*` except `.env.example`) coexist.
 
@@ -317,8 +347,8 @@ Single `app/wm/[...path]/route.ts` dispatching GET/POST like `Handler.do_GET` /
   close/timeout/TTL sweep; public_state redaction and cookie attributes; HTTP checks
   (origin, content type, body limit, invalid JSON, NaN); invite encryption round-trip
   and tamper; YouTube parsers with fixture snippets and video-ID extraction.
-- `npm run build` must pass. No live browser/Supabase e2e is possible here; README lists
-  manual smoke steps to run after deploy.
+- `npm run build` must pass. No live browser/Firebase e2e is possible here (no project
+  credentials); README lists manual smoke steps to run after deploy.
 
 ## Calls made (builder can treat these as settled)
 
@@ -326,21 +356,24 @@ Single `app/wm/[...path]/route.ts` dispatching GET/POST like `Handler.do_GET` /
   over; rooms are transient).
 - Polling intervals: guest 2000ms, host 1500ms; full state each poll; no conditional
   204 optimization.
-- Room state as one JSONB document with a separate `version` column and CAS retries
-  rather than normalized tables or SQL RPC mutations.
+- Room state as one document per room in `wm_rooms` with a separate `version` field and
+  CAS retries rather than normalized subcollections.
+- Firestore doc IDs are hashed (`sha256(roomKey)` / `sha256(tag)`) so names like `__x__`
+  work and IDs are always valid; rate limits are one doc per tag with a hits array
+  (no composite indexes, no cleanup scan of hits rows).
 - AES-256-GCM invite tokens keyed by `WATERMUSIC_SECRET` instead of Fernet key files.
 - Inline metadata fetch on add; opportunistic sweep instead of cron.
-- Polling instead of Supabase Realtime.
+- Polling instead of Firestore realtime listeners.
 - Keep `server.py` as legacy, with only the host-presence patch in `_room_state` so the
   polling frontend keeps legacy rooms alive while idle.
-- Assume party scale (tens of guests), Vercel Hobby + Supabase Free; throttle presence
+- Assume party scale (tens of guests), Vercel Hobby + Firebase Spark; throttle presence
   writes (10s freshness) and retry CAS up to 12 times.
 - Inline YouTube metadata on `/wm/add` with route `maxDuration = 60` (Hobby default max
   is 300s with Fluid compute).
 
 ## Open items for the builder
 
-- Pick current stable Next.js/React/Supabase JS/qrcode/vitest versions and compatible
+- Pick current stable Next.js/React/firebase-admin/qrcode/vitest versions and compatible
   TypeScript config; confirm rewrite + CSP header behavior for static HTML in `public/`
   on that version and use middleware if headers don't stick on rewrites.
 - Exact module boundaries and helper APIs inside `lib/`; how the dispatch layer wires
