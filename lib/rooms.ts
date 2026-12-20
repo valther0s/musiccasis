@@ -1,18 +1,26 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import {
   ADMIN_COOKIE,
   COOKIE_MAX_AGE,
   GUEST_COOKIE,
   HOST_COOKIE,
   LEGACY_GUEST_COOKIE,
+  MAX_RATE_HITS,
+  RATE_WINDOW,
+  authCookie,
   cookieName,
+  decryptInvite,
+  encryptInvite,
+  hashPassword,
   hashToken,
   parseCookie,
   timingSafeEqualStr,
+  verifyPassword,
 } from "./auth";
-import { BadRequestError, BusyError, GuestJoinRequiredError, RoomClosedError, StaffRequiredError } from "./errors";
+import { BadRequestError, BusyError, GuestJoinRequiredError, RoomClosedError, RoomNotFoundError, StaffRequiredError } from "./errors";
+import { qrSvg } from "./qr";
 import type { RoomStore, RoomRow } from "./store";
-import { NAME_BAD_RE, type GuestSession, type PasswordHash, type PublicItem, type PublicState, type QueueItem, type Room, type VideoInfo, type Youtube } from "./types";
+import { NAME_BAD_RE, type ApiResult, type GuestSession, type PasswordHash, type PublicItem, type PublicState, type QueueItem, type Room, type VideoInfo, type Youtube } from "./types";
 import { cleanStr, youtubeThumbnail } from "./util";
 
 export const GUEST_STALE = 75;
@@ -80,6 +88,14 @@ export function newRoom(key: string, password: PasswordHash, now: number): Room 
 
 export function touchGuest(room: Room, clientId: string, now: number): void {
   if (clientId) room.seen[clientId] = now;
+}
+
+function bump(room: Room): void {
+  room.seq += 1;
+}
+
+function randomToken(bytes: number): string {
+  return randomBytes(bytes).toString("base64url");
 }
 
 export function guestsOnline(room: Room, now: number): number {
@@ -290,4 +306,361 @@ export async function transactRoom<R>(
     if (attempt >= maxRetries) throw new BusyError();
     await sleep(5 + Math.random() * 20);
   }
+}
+
+// ---- request operations ---------------------------------------------------- //
+
+export interface ReqCtx {
+  deps: Deps;
+  cookieHeader: string | null;
+  originHeader: string | null;
+  publicUrl: string;
+}
+
+const CLAIM_NAME_ERROR =
+  "ชื่อห้องใช้ได้ 1-40 ตัวอักษร ห้ามมีอักขระพัง URL เช่น / ? # % & = + : ; \" < > | และห้ามเป็นจุดล้วน";
+
+async function rateLimited(deps: Deps, tag: string, now: number): Promise<boolean> {
+  return (await deps.store.countRateHits(tag, now - RATE_WINDOW)) >= MAX_RATE_HITS;
+}
+
+export async function getRoomState(req: ReqCtx, key: string, hostSession: string | null): Promise<ApiResult> {
+  return transactRoom(req.deps, key, (row) => {
+    const now = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+
+    const hostValid = hostSession !== null && isHost(room, req.cookieHeader, hostSession, now);
+    if (hostSession !== null && !hostValid) {
+      return { write: false, result: { status: 401, body: { error: "ไม่ใช่จอใหญ่ของห้องนี้" } } };
+    }
+    const guest = currentGuest(room, req.cookieHeader, now);
+    const admin = isAdmin(room, req.cookieHeader, now);
+    if (!guest && !(admin || isHost(room, req.cookieHeader, null, now))) throw new GuestJoinRequiredError();
+
+    let dirty = false;
+    if (hostValid && now - room.host_seen > PRESENCE_FRESH_SEC) {
+      room.host_seen = now;
+      dirty = true;
+    }
+    let cookies: string[] | undefined;
+    if (guest) {
+      if (room.seen[guest.id] === undefined || now - room.seen[guest.id] > PRESENCE_FRESH_SEC) {
+        touchGuest(room, guest.id, now);
+        dirty = true;
+      }
+      if (guest.legacy_cookie) {
+        const guestCookieName = cookieName(room.key, GUEST_COOKIE);
+        if (parseCookie(req.cookieHeader, guestCookieName)) {
+          // Confirm delivery before disabling the old cookie, so a retry keeps ownership.
+          delete guest.legacy_cookie;
+          dirty = true;
+        } else {
+          const raw = parseCookie(req.cookieHeader, cookieName(room.key, LEGACY_GUEST_COOKIE));
+          const lifetime = Math.max(1, Math.ceil(guest.expires_at - now));
+          cookies = [
+            authCookie(guestCookieName, raw, lifetime),
+            authCookie(cookieName(room.key, LEGACY_GUEST_COOKIE), "", 0),
+          ];
+        }
+      }
+    }
+    const state = { ...publicState(room, guest, now), admin };
+    const result: ApiResult = { status: 200, body: state };
+    if (cookies) result.cookies = cookies;
+    return dirty ? { write: true, room, result } : { write: false, result };
+  });
+}
+
+export async function searchSongs(req: ReqCtx, key: string, q: string): Promise<ApiResult> {
+  const row = await req.deps.store.getRoom(key);
+  if (!row) throw new RoomNotFoundError();
+  const room = row.data;
+  if (room.closed) throw new RoomClosedError(room.closed);
+  participant(room, req.cookieHeader, {}, req.deps.now());
+
+  const term = q.trim().slice(0, 200);
+  const results = term ? await req.deps.youtube.search(term) : [];
+  const ratings = await req.deps.youtube.videoAgeRatings(
+    results.map((item) => item.videoId),
+    { watchWait: 1.2, reservedSlots: 2 },
+  );
+  const visible = results.filter((item) => ratings[item.videoId] !== true);
+  for (const item of visible) req.deps.youtube.storeMeta(item.videoId, item);
+  return { status: 200, body: { results: visible } };
+}
+
+export async function claimHost(req: ReqCtx, body: Record<string, unknown>): Promise<ApiResult> {
+  const key = roomKey(body.room);
+  const password = body.password;
+  if (!validName(key)) throw new BadRequestError(CLAIM_NAME_ERROR);
+  if (typeof password !== "string" || !password) throw new BadRequestError("ต้องตั้งรหัสผ่าน");
+
+  const rateTag = `pw|${key}`;
+  const raw = randomToken(32);
+  const session = randomToken(12);
+  const assign = (room: Room, at: number): void => {
+    room.admins = {};
+    room.host_token_hash = hashToken(raw);
+    room.host_session = session;
+    room.host_seen = at;
+    room.host_expires_at = at + COOKIE_MAX_AGE;
+    bump(room);
+  };
+
+  const result = await transactRoom<ApiResult>(req.deps, key, async (row) => {
+    const at = req.deps.now();
+    const joinUrl = `${req.publicUrl}/r/${encodeURIComponent(key)}`;
+    if (!row || row.data.closed) {
+      const candidate = newRoom(key, hashPassword(password), at);
+      assign(candidate, at);
+      return {
+        write: true,
+        room: candidate,
+        result: {
+          status: 200,
+          body: { room: key, cmdSeq: candidate.cmd_seq, hostSession: session, created: true, joinUrl },
+        },
+      };
+    }
+    const room = row.data;
+    if (await rateLimited(req.deps, rateTag, at)) {
+      return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
+    }
+    if (!verifyPassword(password, room.password)) {
+      await req.deps.store.addRateHit(rateTag, at);
+      return { write: false, result: { status: 403, body: { error: "รหัสห้องไม่ถูกต้อง" } } };
+    }
+    if (hostActive(room, at) && body.force !== true) {
+      return { write: false, result: { status: 409, body: { error: "ห้องนี้มีจอใหญ่อยู่แล้ว" } } };
+    }
+    assign(room, at);
+    return {
+      write: true,
+      room,
+      result: {
+        status: 200,
+        body: { room: key, cmdSeq: room.cmd_seq, hostSession: session, created: false, joinUrl },
+      },
+    };
+  });
+  if (result.status !== 200) return result;
+  return { ...result, cookies: [authCookie(cookieName(key, HOST_COOKIE), raw)] };
+}
+
+export async function adminLogin(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  const raw = randomToken(32);
+  const password = body.password;
+  return transactRoom<ApiResult>(req.deps, key, async (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    const rateTag = `pw|${room.key}`;
+    if (await rateLimited(req.deps, rateTag, at)) {
+      return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
+    }
+    if (typeof password !== "string" || !verifyPassword(password, room.password)) {
+      await req.deps.store.addRateHit(rateTag, at);
+      return { write: false, result: { status: 403, body: { error: "รหัสห้องไม่ถูกต้อง" } } };
+    }
+    delete room.admins[cookieKey(room, ADMIN_COOKIE, req.cookieHeader)];
+    room.admins[hashToken(raw)] = at;
+    bump(room);
+    return {
+      write: true,
+      room,
+      result: {
+        status: 200,
+        body: { ok: true },
+        cookies: [authCookie(cookieName(room.key, ADMIN_COOKIE), raw)],
+      },
+    };
+  });
+}
+
+export async function adminLogout(req: ReqCtx, key: string): Promise<ApiResult> {
+  if (!validName(key)) throw new RoomNotFoundError();
+  await transactRoom(req.deps, key, (row) => {
+    if (!row) return { write: false, result: null };
+    const room = row.data;
+    const adminKey = cookieKey(room, ADMIN_COOKIE, req.cookieHeader);
+    const revoked = adminKey in room.admins;
+    if (revoked) {
+      delete room.admins[adminKey];
+      bump(room);
+    }
+    return { write: revoked, room, result: null };
+  });
+  return { status: 200, body: "ok", cookies: [authCookie(cookieName(key, ADMIN_COOKIE), "", 0)] };
+}
+
+export async function adminCheck(req: ReqCtx, key: string): Promise<ApiResult> {
+  const row = await req.deps.store.getRoom(key);
+  if (!row) return { status: 401, body: { error: "โทเคนผู้ดูแลไม่ถูกต้อง" } };
+  const room = row.data;
+  if (room.closed) throw new RoomClosedError(room.closed);
+  if (isAdmin(room, req.cookieHeader, req.deps.now())) return { status: 200, body: { ok: true } };
+  return { status: 401, body: { error: "โทเคนผู้ดูแลไม่ถูกต้อง" } };
+}
+
+export async function joinGuest(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, async (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+
+    const existing = currentGuest(room, req.cookieHeader, at);
+    if (existing) return { write: false, result: { status: 200, body: { nickname: existing.nickname } } };
+
+    const nickname = guestNickname(body);
+    const storedInvite = room.guest_invite;
+    const pin = decryptInvite(storedInvite, req.deps.secret);
+    const invite = body.invite ?? "";
+    if (invite) {
+      if (
+        !pin ||
+        typeof invite !== "string" ||
+        !/^[\x00-\x7f]*$/.test(invite) ||
+        !timingSafeEqualStr(invite, storedInvite)
+      ) {
+        return {
+          write: false,
+          result: { status: 403, body: { error: "คำเชิญไม่ถูกต้องหรือหมดอายุแล้ว", code: "invalid_invite" } },
+        };
+      }
+    } else {
+      const rateTag = `join|${hashToken(storedInvite || room.key)}`;
+      if (await rateLimited(req.deps, rateTag, at)) {
+        return { write: false, result: { status: 429, body: { error: "ลองอีกครั้งในอีกสักครู่" } } };
+      }
+      const enteredPin = body.pin ?? "";
+      if (
+        !pin ||
+        typeof enteredPin !== "string" ||
+        !/^[0-9]{6}$/.test(enteredPin) ||
+        !timingSafeEqualStr(enteredPin, pin)
+      ) {
+        await req.deps.store.addRateHit(rateTag, at);
+        return { write: false, result: { status: 403, body: { error: "รหัสเข้าห้องไม่ถูกต้อง" } } };
+      }
+    }
+
+    const raw = randomToken(32);
+    const guest: GuestSession = { id: randomToken(12), nickname, expires_at: at + COOKIE_MAX_AGE };
+    room.guest_sessions[hashToken(raw)] = guest;
+    touchGuest(room, guest.id, at);
+    bump(room);
+    return {
+      write: true,
+      room,
+      result: {
+        status: 200,
+        body: { nickname },
+        cookies: [authCookie(cookieName(room.key, GUEST_COOKIE), raw)],
+      },
+    };
+  });
+}
+
+export async function renameGuest(req: ReqCtx, key: string, body: Record<string, unknown>): Promise<ApiResult> {
+  return transactRoom(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    const guest = currentGuest(room, req.cookieHeader, at);
+    if (!guest) throw new GuestJoinRequiredError();
+    const nickname = guestNickname(body);
+    guest.nickname = nickname;
+    for (const item of room.queue) {
+      if (item.by === guest.id) item.nickname = nickname;
+    }
+    if (room.now && room.now.by === guest.id) room.now.nickname = nickname;
+    bump(room);
+    return { write: true, room, result: { status: 200, body: { nickname } } };
+  });
+}
+
+export async function leaveGuest(req: ReqCtx, key: string): Promise<ApiResult> {
+  if (!validName(key)) throw new RoomNotFoundError();
+  await transactRoom(req.deps, key, (row) => {
+    if (!row) return { write: false, result: null };
+    const room = row.data;
+    const keyOfGuest = guestKey(room, req.cookieHeader);
+    const guest = keyOfGuest ? room.guest_sessions[keyOfGuest] : undefined;
+    const adminKey = cookieKey(room, ADMIN_COOKIE, req.cookieHeader);
+    const adminRevoked = adminKey in room.admins;
+    if (adminRevoked) delete room.admins[adminKey];
+    if (guest) {
+      delete room.guest_sessions[keyOfGuest];
+      delete room.seen[guest.id];
+    }
+    const changed = Boolean(guest) || adminRevoked;
+    if (changed) bump(room);
+    return { write: changed, room, result: null };
+  });
+  return {
+    status: 200,
+    body: "ok",
+    cookies: [GUEST_COOKIE, LEGACY_GUEST_COOKIE, ADMIN_COOKIE].map((prefix) =>
+      authCookie(cookieName(key, prefix), "", 0),
+    ),
+  };
+}
+
+export async function hostCheck(req: ReqCtx, key: string, hostSession: string | null): Promise<ApiResult> {
+  return transactRoom<ApiResult>(req.deps, key, (row) => {
+    const at = req.deps.now();
+    if (!row) throw new RoomNotFoundError();
+    const room = row.data;
+    if (room.closed) throw new RoomClosedError(room.closed);
+    if (!isHost(room, req.cookieHeader, hostSession, at)) {
+      return { write: false, result: { status: 401, body: { error: "ไม่ใช่จอใหญ่ของห้องนี้" } } };
+    }
+    room.host_seen = at;
+    return {
+      write: true,
+      room,
+      result: {
+        status: 200,
+        body: { ok: true, cmdSeq: room.cmd_seq, hostSession: room.host_session },
+      },
+    };
+  });
+}
+
+export async function hostInvite(req: ReqCtx, key: string, hostSession: string | null): Promise<ApiResult> {
+  const issued = await transactRoom<{ status: number; body: unknown; pin?: string; invite?: string }>(
+    req.deps,
+    key,
+    (row) => {
+      const at = req.deps.now();
+      if (!row) throw new RoomNotFoundError();
+      const room = row.data;
+      if (room.closed) throw new RoomClosedError(room.closed);
+      const session = typeof hostSession === "string" ? hostSession : "";
+      if (!isHost(room, req.cookieHeader, session, at)) {
+        return { write: false, result: { status: 401, body: { error: "ไม่ใช่จอใหญ่ของห้องนี้" } } };
+      }
+      const existing = decryptInvite(room.guest_invite, req.deps.secret);
+      if (existing) {
+        return { write: false, result: { status: 200, body: null, pin: existing, invite: room.guest_invite } };
+      }
+      const pin = randomInt(0, 1_000_000).toString().padStart(6, "0");
+      const invite = encryptInvite(pin, req.deps.secret);
+      room.guest_invite = invite;
+      return { write: true, room, result: { status: 200, body: null, pin, invite } };
+    },
+  );
+  if (issued.status !== 200) return { status: issued.status, body: issued.body };
+  const base = req.originHeader || req.publicUrl;
+  const url = `${base}/r/${encodeURIComponent(key)}#invite=${issued.invite}`;
+  const svg = await qrSvg(url);
+  return {
+    status: 200,
+    body: { pin: issued.pin, qr: Buffer.from(svg, "utf8").toString("base64") },
+  };
 }
