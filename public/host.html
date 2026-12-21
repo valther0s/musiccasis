@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#04122f">
+  <meta name="theme-color" content="#040b1b">
   <title>WaterMusic</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
@@ -50,7 +50,9 @@
     <div class="stage" id="stage">
       <div id="player"></div>
       <div id="idle">
+        <div class="idle-eq" aria-hidden="true"><span class="eq"><i></i><i></i><i></i><i></i><i></i></span></div>
         <div class="brand">Water<b>Music</b></div>
+        <div class="idle-hint">สแกนเพื่อเพิ่มเพลง</div>
         <img class="qr idleqr" id="qrBig" alt="QR สำหรับสแกนเพิ่มเพลง" hidden>
         <div class="joinurl">ชื่อห้อง: <span id="keyBig"></span></div>
         <div class="join-pin" id="pinBig" hidden><span>รหัสเข้าห้อง</span> <strong></strong></div>
@@ -62,7 +64,10 @@
     </div>
 
     <div class="controls">
-      <div class="nowtitle" id="nowTitle">ยังไม่มีเพลง</div>
+      <div class="nowbar">
+        <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <div class="nowtitle" id="nowTitle">ยังไม่มีเพลง</div>
+      </div>
       <button class="btn small ghost" id="cPlay"><svg class="ic solid"><use href="#i-pause"></use></svg><span id="cPlayLabel">หยุด</span></button>
       <button class="btn small ghost" id="cSkip"><svg class="ic solid"><use href="#i-skip"></use></svg>ข้าม</button>
       <button class="btn small ghost" id="cRestart"><svg class="ic"><use href="#i-restart"></use></svg>เริ่มใหม่</button>
